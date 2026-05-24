@@ -1,0 +1,1166 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>心理沙盘语义词典 - 翻页运镜版</title>
+    <style>
+        body {
+            margin: 0; overflow: hidden;
+            background: linear-gradient(to bottom, #0a0808 0%, #1a1210 50%, #050302 100%);
+            font-family: 'Helvetica Neue', Arial, sans-serif;
+            display: flex; justify-content: center; align-items: center; height: 100vh;
+        }
+
+        #canvas-wrapper { position: relative; width: 100%; height: 100%; }
+        #canvas-container { position: absolute; top: 0; left: 0; width: 100%; height: 100%; display: block; z-index: 10; pointer-events: auto; }
+
+        /* 摄像头与UI */
+        #video-container {
+            position: absolute; top: 20px; right: 20px; width: 160px; height: 120px; z-index: 25;
+            border: 2px solid rgba(166, 124, 82, 0.5); border-radius: 8px; overflow: hidden;
+            transform: scaleX(-1); box-shadow: 0 0 20px rgba(0,0,0,0.8); background: rgba(0,0,0,0.6);
+        }
+        #input-video { width: 100%; height: 100%; object-fit: cover; opacity: 0.6; position: absolute; top: 0; left: 0; }
+        #skeleton-canvas { position: absolute; top: 0; left: 0; width: 100%; height: 100%; z-index: 10; }
+
+        #ui-layer {
+            position: absolute; top: 30px; left: 30px; z-index: 25; pointer-events: none;
+            color: #fff; text-shadow: 0 0 10px rgba(0,0,0,0.8);
+        }
+
+        h1 {
+            font-family: serif; font-weight: 700; letter-spacing: 2px; font-size: 2.2rem; margin: 0 0 10px 0;
+            color: #e8d8c8; filter: drop-shadow(0 0 8px rgba(166, 124, 82, 0.6));
+        }
+
+        .instructions {
+            font-size: 0.9rem; color: #ddd; line-height: 1.8; max-width: 380px;
+            background: rgba(26, 20, 18, 0.8); padding: 15px; border-radius: 8px;
+            border-left: 3px solid #a67c52; backdrop-filter: blur(8px); border: 1px solid rgba(255, 255, 255, 0.1);
+            transition: opacity 0.5s;
+        }
+        .highlight { color: #ffd700; font-weight: bold; }
+        #status-text { margin-bottom: 10px; font-size: 1.1rem; color: #fff; font-weight: bold; }
+
+        #loading {
+            position: absolute; top: 50%; left: 50%; transform: translate(-50%, -50%);
+            color: #a67c52; font-size: 1.2rem; letter-spacing: 3px; z-index: 30; pointer-events: none;
+        }
+    </style>
+
+    <script src="./sandtools_data.js"></script>
+
+    <script type="importmap">
+        {
+            "imports": {
+                "three": "https://cdn.jsdelivr.net/npm/three@0.160.0/build/three.module.js",
+                "three/addons/": "https://cdn.jsdelivr.net/npm/three@0.160.0/examples/jsm/"
+            }
+        }
+    </script>
+</head>
+<body>
+
+    <div id="canvas-wrapper">
+        <div id="canvas-container"></div>
+        <div id="video-container">
+            <video id="input-video" autoplay playsinline muted></video>
+            <canvas id="skeleton-canvas"></canvas>
+        </div>
+        <div id="ui-layer">
+            <h1>沙盘意象矩阵</h1>
+            <div id="status-text">系统初始化...</div>
+            <div class="instructions" id="instruction-panel">
+                • 状态 : <span id="mode-badge" class="highlight">全景词环浏览</span><br/>
+                • <span class="highlight">张手 + 向左划</span> : 拨动词环 (单向)<br/>
+                • <span class="highlight">握拳抓取 (保持)</span> : 召唤档案古籍<br/>
+                • <span class="highlight">张手 + 向上划</span> : 归档并退回词环
+            </div>
+        </div>
+        <div id="loading">重构潜意识空间结构...</div>
+    </div>
+
+    <script type="module">
+        import * as THREE from 'three';
+        import { FilesetResolver, HandLandmarker } from 'https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.0';
+
+        // 直接映射外部独立的文本数据库，释放HTML内部空间
+        const SAND_TOOLS_DATA = window.MY_SAND_TOOLS_DB;
+
+        const STATE = {
+            RING: 'ring',
+            TRANSITION: 'trans',
+            OPENED: 'opened',
+            ZOOM: 'zoom'
+        };
+        let currentState = STATE.RING;
+
+        let scene, camera, renderer;
+        let mainSceneGroup = new THREE.Group();
+        let ringGroup = new THREE.Group();
+        let bookGroup = new THREE.Group();
+        let leftPageGroup, rightPageMesh, detailPaperMeshLeft, detailPaperMeshRight;
+
+        const totalItems = SAND_TOOLS_DATA.length;
+        const ringRadius = 60;
+        const angleStep = (Math.PI * 2) / totalItems;
+        let ringWordMeshes = [];
+        let currentActiveIndex = 0;
+        let targetRingRotY = 0;
+
+        let sharedCanvasLeft, sharedCtxLeft, sharedTexLeft;
+        let sharedCanvasRight, sharedCtxRight, sharedTexRight;
+        let sharedCanvasDetailLeft, sharedCtxDetailLeft, sharedTexDetailLeft;
+        let sharedCanvasDetailRight, sharedCtxDetailRight, sharedTexDetailRight;
+
+        let handPos = { x: 0, y: 0 };
+        let lastHandPos = { x: 0, y: 0 };
+        let isHandPresent = false;
+        let swipeCooldown = 0;
+
+        let fistHoldFrames = 0;
+        let pinchHoldFrames = 0;
+
+        const tempWorldPos = new THREE.Vector3();
+
+        let flyingPages = [];
+        let targetFlyingRots = [];
+
+        // === 第 1 步：添加到全局变量区 ===
+        let centerGloryIcon;        // 巨型顶部浮空图标
+        let iconParticleGroup;      // 粒子容器
+        let iconParticles = [];     // 粒子运动数据池
+        const MAX_ICON_PARTICLES = 30; // 最大同时渲染的金色光点数
+
+        let targetLeftPageRotY = Math.PI;
+        let targetDetailScale = 0;
+        let targetDetailPosY = -20;
+        let targetDetailAlpha = 0;
+
+        let targetBookPosY = 150;
+        let targetBookRotX = 0;
+        let targetRingScale = 1;
+        let targetRingPosY = 10;
+        let targetRingPosZ = 0;
+
+        function initThree() {
+            const container = document.getElementById('canvas-container');
+            scene = new THREE.Scene();
+            scene.add(mainSceneGroup);
+
+            camera = new THREE.PerspectiveCamera(45, window.innerWidth / window.innerHeight, 0.1, 1000);
+            camera.position.set(0, 0, 120);
+            camera.lookAt(0, 0, 0);
+
+            renderer = new THREE.WebGLRenderer({ antialias: true, alpha: true });
+            renderer.setSize(window.innerWidth, window.innerHeight);
+            renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
+            container.appendChild(renderer.domElement);
+
+            const ambientLight = new THREE.AmbientLight(0xffeedd, 0.4);
+            scene.add(ambientLight);
+            const dirLight = new THREE.DirectionalLight(0xffffff, 1.5);
+            dirLight.position.set(10, 30, 75);
+            scene.add(dirLight);
+            const spotLight = new THREE.SpotLight(0xd4af37, 3);
+            spotLight.position.set(0, 20, 70);
+            spotLight.angle = Math.PI / 3;
+            spotLight.penumbra = 0.8;
+            scene.add(spotLight);
+
+
+
+            initSharedTextures();
+            buildWordRing();
+            mainSceneGroup.add(ringGroup);
+
+            createAdvancedBook();
+            mainSceneGroup.add(bookGroup);
+
+            // === 修改 Step 1：构建【呼吸感悬浮图标】与【密集精致大曲线粒子线】 ===
+            const iconCanvas = document.createElement('canvas');
+            iconCanvas.width = 256; iconCanvas.height = 256;
+            const iconTex = new THREE.CanvasTexture(iconCanvas);
+            const iconMat = new THREE.SpriteMaterial({ map: iconTex, transparent: true, opacity: 0 });
+            centerGloryIcon = new THREE.Sprite(iconMat);
+
+            // 【参数精调 1 - 位置下移】：整体下移至 Y=18（离文字更近，紧凑高显）
+            centerGloryIcon.position.set(0, 22, -10);
+            // 【参数精调 2 - 图标放大】：尺寸从 26 进一步放大至 29，达到吸睛黄金比例
+            centerGloryIcon.scale.set(29, 29, 29);
+            mainSceneGroup.add(centerGloryIcon);
+            centerGloryIcon.userData = { canvas: iconCanvas, ctx: iconCanvas.getContext('2d'), texture: iconTex, targetOpacity: 0 };
+
+            // === 预热“大曲线指引线”粒子系统 ===
+            iconParticleGroup = new THREE.Group();
+            mainSceneGroup.add(iconParticleGroup);
+
+            // 制作一个高饱和度、带白金光强核心的高清粒子贴图
+            const pCanvas = document.createElement('canvas');
+            pCanvas.width = 64; pCanvas.height = 64;
+            const pCtx = pCanvas.getContext('2d');
+            let gradient = pCtx.createRadialGradient(32, 32, 0, 32, 32, 32);
+            gradient.addColorStop(0, 'rgba(255, 250, 200, 1)'); // 白金强光核心：提供高显亮度
+            gradient.addColorStop(0.12, 'rgba(255, 215, 0, 1)'); // 纯金色爆发圈
+            gradient.addColorStop(0.35, 'rgba(212, 175, 55, 0.4)'); // 优雅柔光层
+            gradient.addColorStop(1, 'rgba(0,0,0,0)');
+            pCtx.fillStyle = gradient; pCtx.fillRect(0, 0, 64, 64);
+            const pTex = new THREE.CanvasTexture(pCanvas);
+
+            // Points 材质设置
+            const pMat = new THREE.PointsMaterial({
+                // 【参数精调 3 - 保持细小精致】：通过 0.7 尺寸守住精致感，拒绝粗糙大颗粒
+                size: 1.0,
+                map: pTex, transparent: true, opacity: 0.95,
+                blending: THREE.AdditiveBlending,
+                depthWrite: false
+            });
+
+            const singlePointGeo = new THREE.BufferGeometry();
+            singlePointGeo.setAttribute('position', new THREE.BufferAttribute(new Float32Array([0, 0, 0]), 3));
+
+            // 【参数精调 4 - 数量暴增至 150】：数量拉高 5 倍！用极密颗粒连成星芒绸带
+            const ULTRADENSE_MAX_PARTICLES = 350;
+
+            for (let i = 0; i < ULTRADENSE_MAX_PARTICLES; i++) {
+                let pt = new THREE.Points(singlePointGeo, pMat.clone());
+                pt.visible = false;
+                iconParticleGroup.add(pt);
+
+                iconParticles.push({
+                    mesh: pt,
+                    progress: i / ULTRADENSE_MAX_PARTICLES, // 细密平铺
+                    speed: 0.0035 + Math.random() * 0.001, // 微调流速使其丝滑
+                    blinkSpeed: 0.04 + Math.random() * 0.05,
+                    seed: Math.random() * 100
+                });
+            }
+
+            updateActiveRingItem();
+            window.addEventListener('resize', onWindowResize);
+        }
+
+        function buildWordRing() {
+            const geo = new THREE.PlaneGeometry(32, 8);
+            for(let i = 0; i < totalItems; i++) {
+                const canvas = document.createElement('canvas');
+                canvas.width = 1024; canvas.height = 256;
+                const ctx = canvas.getContext('2d');
+                const tex = new THREE.CanvasTexture(canvas);
+                tex.colorSpace = THREE.SRGBColorSpace;
+                if (renderer) tex.anisotropy = renderer.capabilities.getMaxAnisotropy();
+
+                const mat = new THREE.MeshBasicMaterial({
+                    map: tex,
+                    transparent: true, depthWrite: false, side: THREE.DoubleSide
+                });
+                const mesh = new THREE.Mesh(geo, mat);
+
+                const angle = i * angleStep;
+                mesh.position.set(Math.sin(angle) * ringRadius, 0, Math.cos(angle) * ringRadius);
+
+                mesh.userData = {
+                    index: i,
+                    baseName: SAND_TOOLS_DATA[i].name,
+                    canvas: canvas, ctx: ctx, texture: tex, isActive: null
+                };
+
+                ringWordMeshes.push(mesh);
+                ringGroup.add(mesh);
+            }
+            ringGroup.rotation.x = 0.28;
+            ringGroup.position.y = targetRingPosY;
+        }
+
+        // ===================================================================
+        // 【视觉引擎重构一】：多层霓虹发光文字染色系统（彻底解决不吸睛问题）
+        // ===================================================================
+        function updateActiveRingItem() {
+            let normAngle = targetRingRotY % (Math.PI * 2);
+            if (normAngle < 0) normAngle += Math.PI * 2;
+
+            let activeIdx = Math.round((Math.PI * 2 - normAngle) / angleStep) % totalItems;
+            if (activeIdx < 0) activeIdx += totalItems;
+            currentActiveIndex = activeIdx;
+
+            ringWordMeshes.forEach((mesh, i) => {
+                const isActive = (i === currentActiveIndex);
+                if (mesh.userData.isActive !== isActive) {
+                    mesh.userData.isActive = isActive;
+                    const ctx = mesh.userData.ctx;
+                    ctx.clearRect(0, 0, 1024, 256);
+                    ctx.textBaseline = 'middle';
+
+                    if(isActive) {
+                        // 1. 字体改为更有力量感、字重更大的粗黑体 (900字重)
+                        ctx.font = '900 125px "Noto Serif SC", "Source Han Serif SC", "STZhongsong", "SimSun", serif';
+                        ctx.textAlign = 'center';
+
+                        // 2. 外层：柔和克制的金色光晕
+                        ctx.shadowColor = 'rgba(255, 215, 0, 0.4)'; // 柔和透明的金色
+                        ctx.shadowBlur = 40; // 光晕扩散范围
+                        ctx.fillStyle = '#ffda75'; // 底色用偏白一点的淡金
+                        ctx.fillText(mesh.userData.baseName, 512, 128);
+
+                        // 3. 内层：亮白色强高光与自发光文字本体
+                        ctx.shadowColor = 'rgba(255, 255, 255, 0.8)'; // 内层高亮白光
+                        ctx.shadowBlur = 15; // 紧贴文字的高光
+                        ctx.fillStyle = '#ffffff'; // 文字本体纯白
+                        ctx.fillText(mesh.userData.baseName, 512, 128);
+
+                        // 恢复默认，防止影响其他绘制
+                        ctx.shadowColor = 'transparent'; ctx.shadowBlur = 0;
+                    }  else {
+                        // 【优化：高阶调色】将未选中文字颜色改为高级暗金色，不再偏白，尽显古籍质感
+                        ctx.font = '75px serif';
+                        ctx.textAlign = 'center';
+                        // 使用带有中世纪古董金质感的暗金色，沉稳而奢华
+                        ctx.fillStyle = '#a8936f'; // 👈 精准修改这里为暗古董金
+                        ctx.shadowColor = 'transparent';
+                        ctx.shadowBlur = 0;
+                        ctx.fillText(mesh.userData.baseName, 512, 128);
+                    }
+                    mesh.userData.texture.needsUpdate = true;
+                }
+                mesh.userData.targetScale = isActive ? 1.5 : 1.0;
+            });
+
+            // 2. 顶部 3D 悬浮大图腾图标高阶绘图优化（加入柔和冷白轮廓影）
+            if (centerGloryIcon) {
+                const cUserData = centerGloryIcon.userData;
+                const ctx = cUserData.ctx;
+
+                ctx.clearRect(0, 0, 256, 256);
+
+                // 在图标后方画一个若隐若现的精神化柔和高光圆影，完美凸显 3D 图标本体
+                let iconGrad = ctx.createRadialGradient(128, 128, 0, 128, 128, 120);
+                iconGrad.addColorStop(0, 'rgba(255, 255, 255, 0.25)'); // 冷白月光
+                iconGrad.addColorStop(0.4, 'rgba(212, 175, 55, 0.08)');
+                iconGrad.addColorStop(1, 'rgba(0,0,0,0)');
+                ctx.fillStyle = iconGrad; ctx.beginPath(); ctx.arc(128, 128, 120, 0, Math.PI*2); ctx.fill();
+
+                // 绘制图形主体
+                ctx.fillStyle = '#ffffff';
+                ctx.font = '165px sans-serif';
+                ctx.textAlign = 'center';
+                ctx.textBaseline = 'middle';
+                ctx.fillText(SAND_TOOLS_DATA[currentActiveIndex].icon, 128, 128);
+
+                cUserData.texture.needsUpdate = true;
+                cUserData.targetOpacity = 0.98; // 极高不透明度突显
+
+                // 双流粒子路径平滑重置
+                iconParticles.forEach((p, idx) => {
+                    if (idx < 150) {
+                        p.progress = idx / 150;
+                    } else {
+                        p.progress = (idx - 150) / (iconParticles.length - 150);
+                    }
+                    p.progress += Math.random() * 0.15;
+                    if (p.progress > 1) p.progress -= 1;
+                });
+                // 每次切换词环，强制同步更新书本内容
+updateCanvasContent(currentActiveIndex);
+            }
+        }
+
+        function initSharedTextures() {
+            const maxAnis = renderer.capabilities.getMaxAnisotropy();
+            sharedCanvasLeft = document.createElement('canvas'); sharedCanvasLeft.width = 1024; sharedCanvasLeft.height = 1400;
+            sharedCtxLeft = sharedCanvasLeft.getContext('2d'); sharedTexLeft = new THREE.CanvasTexture(sharedCanvasLeft);
+            sharedTexLeft.colorSpace = THREE.SRGBColorSpace; sharedTexLeft.anisotropy = maxAnis;
+
+            sharedCanvasRight = document.createElement('canvas'); sharedCanvasRight.width = 1024; sharedCanvasRight.height = 1400;
+            sharedCtxRight = sharedCanvasRight.getContext('2d'); sharedTexRight = new THREE.CanvasTexture(sharedCanvasRight);
+            sharedTexRight.colorSpace = THREE.SRGBColorSpace; sharedTexRight.anisotropy = maxAnis;
+
+            // 详情页纹理：拆分为左右两张
+            sharedCanvasDetailLeft = document.createElement('canvas'); sharedCanvasDetailLeft.width = 1000; sharedCanvasDetailLeft.height = 1400;
+            sharedCtxDetailLeft = sharedCanvasDetailLeft.getContext('2d'); sharedTexDetailLeft = new THREE.CanvasTexture(sharedCanvasDetailLeft);
+            sharedTexDetailLeft.colorSpace = THREE.SRGBColorSpace; sharedTexDetailLeft.anisotropy = maxAnis;
+
+            sharedCanvasDetailRight = document.createElement('canvas'); sharedCanvasDetailRight.width = 1000; sharedCanvasDetailRight.height = 1400;
+            sharedCtxDetailRight = sharedCanvasDetailRight.getContext('2d'); sharedTexDetailRight = new THREE.CanvasTexture(sharedCanvasDetailRight);
+            sharedTexDetailRight.colorSpace = THREE.SRGBColorSpace; sharedTexDetailRight.anisotropy = maxAnis;
+        }
+
+        // ===================================================================
+// 【终极排版重构】：自适应左图右文 & 详情页纵向空行呼吸系统
+// ===================================================================
+function updateCanvasContent(index) {
+    const data = SAND_TOOLS_DATA[index];
+
+    // ---------------------------------------------------------------
+// 1. 书本左页：彻底精简，【只放置纯图形/图腾】，去除所有文字
+// ---------------------------------------------------------------
+const ctxL = sharedCtxLeft;
+    ctxL.fillStyle = '#f2ebe1';
+    ctxL.fillRect(0, 0, 1024, 1400);
+    ctxL.strokeStyle = '#5c3a21';
+    ctxL.lineWidth = 4;
+    ctxL.strokeRect(80, 130, 865, 1140);
+
+// ==============================================
+// 【所有沙具都生效：统一用照片】
+// ==============================================
+// 1. 定义图片尺寸（3:4 竖版，和你豹子的参数保持一致）
+const imgWidth = 825;
+const imgHeight = 1100;
+const x = 512 - imgWidth / 2;
+const y = 700 - imgHeight / 2;
+
+// 2. 构建图片路径（根据沙具名称自动匹配）
+let imgSrc = "";
+switch(data.name) {
+    case "羚羊": imgSrc = "./images/antelope.jpg"; break;
+    case "婴儿": imgSrc = "./images/baby.jpg"; break;
+    case "鸟巢": imgSrc = "./images/bird nest.jpg"; break;
+    case "血池": imgSrc = "./images/blood pool.jpg"; break;
+    case "桥": imgSrc = "./images/bridge.jpg"; break;
+    case "灌木丛": imgSrc = "./images/bush.jpg"; break;
+    case "笼子": imgSrc = "./images/cage.jpg"; break;
+    case "卡通片": imgSrc = "./images/cartoon.jpg"; break;
+    case "棺材": imgSrc = "./images/coffin.jpg"; break;
+    case "狗": imgSrc = "./images/dog.jpg"; break;
+    case "枯树": imgSrc = "./images/dry tree.jpg"; break;
+    case "父亲": imgSrc = "./images/father.jpg"; break;
+    case "花": imgSrc = "./images/flower.jpg"; break;
+    case "持枪者 2": imgSrc = "./images/gunslinger2.jpg"; break;
+    case "房子": imgSrc = "./images/house.jpg"; break;
+    case "呕血的人": imgSrc = "./images/imprisoned person.jpg"; break;
+    case "被监禁的人": imgSrc = "./images/imprisoned1 person.jpg"; break;
+    case "豹子": imgSrc = "./images/leopard.jpg"; break;
+    case "小女孩": imgSrc = "./images/litter girl.jpg"; break;
+    case "母亲": imgSrc = "./images/mother.jpg"; break;
+    case "山": imgSrc = "./images/mountain.jpg"; break;
+    case "担架": imgSrc = "./images/person on stretcher.jpg"; break;
+    case "警察": imgSrc = "./images/police officer.jpg"; break;
+    case "足球": imgSrc = "./images/soccer ball.jpg"; break;
+    case "持枪者 1": imgSrc = "./images/soldier1.jpg"; break;
+    case "坦克": imgSrc = "./images/tank.jpg"; break;
+    case "老虎": imgSrc = "./images/tiger.jpg"; break;
+    case "塔": imgSrc = "./images/tower.jpg"; break;
+    case "树": imgSrc = "./images/tree.jpg"; break;
+    default:
+        // 找不到对应图片时，用原来的圆形图标兜底
+        imgSrc = null;
+        break;
+}
+
+// 3. 如果有对应图片，就绘制；没有就用原来的Emoji
+if(imgSrc) {
+    const img = new Image();
+    img.src = imgSrc;
+    img.crossOrigin = "anonymous"; // 防止跨域问题
+    img.onload = () => {
+        ctxL.save();
+        ctxL.beginPath();
+        ctxL.roundRect(x, y, imgWidth, imgHeight, 16);
+        ctxL.clip();
+        ctxL.drawImage(img, x, y, imgWidth, imgHeight);
+        ctxL.restore();
+        sharedTexLeft.needsUpdate = true;
+    };
+    img.onerror = () => {
+        console.error(`图片加载失败: ${imgSrc}`);
+        // 加载失败时，还是显示Emoji
+        drawEmojiIcon();
+    };
+} else {
+    drawEmojiIcon();
+}
+
+// 把原来的圆形图标代码封装成一个函数，方便兜底
+function drawEmojiIcon() {
+    ctxL.fillStyle = 'rgba(166, 124, 82, 0.12)';
+    ctxL.beginPath(); ctxL.arc(512, 700, 300, 0, Math.PI * 2); ctxL.fill();
+    ctxL.strokeStyle = 'rgba(166, 124, 82, 0.4)'; ctxL.lineWidth = 2; ctxL.stroke();
+
+    ctxL.fillStyle = '#221100';
+    ctxL.font = '240px sans-serif';
+    ctxL.textAlign = 'center';
+    ctxL.textBaseline = 'middle';
+    ctxL.fillText(data.icon, 512, 700);
+}
+
+// ✅ 左页折痕：在画布最右侧画一条线
+    const foldGrad = ctxL.createLinearGradient(1014, 0, 1024, 0);
+foldGrad.addColorStop(0, 'rgba(60,40,30, 0.1)');
+foldGrad.addColorStop(0.5, 'rgba(60,40,30, 0.7)');
+foldGrad.addColorStop(1, 'rgba(60,40,30, 0.1)');
+ctxL.strokeStyle = foldGrad;
+ctxL.lineWidth = 6;
+    ctxL.beginPath();
+    ctxL.moveTo(1024 - 2, 80); // 靠近最右边，从边框顶部开始
+    ctxL.lineTo(1024 - 2, 1400 - 80); // 一直画到边框底部
+    ctxL.stroke();
+
+
+    // ---------------------------------------------------------------
+    // 2. 书本右页：文字全量东移！自上而下纵向顺排，彻底解决大面积留白
+    // ---------------------------------------------------------------
+    const ctxR = sharedCtxRight;
+ctxR.fillStyle = '#f2ebe1';
+ctxR.fillRect(0, 0, 1024, 1400);
+
+// A. 沙具主名称
+ctxR.fillStyle = '#221100'; // 主名称加深
+ctxR.font = 'bold 76px serif';
+ctxR.textAlign = 'left';
+ctxR.textBaseline = 'alphabetic';
+ctxR.fillText(data.name, 120, 180);
+
+// 典雅的分隔细金线
+ctxR.strokeStyle = '#a67c52';
+ctxR.lineWidth = 3;
+ctxR.beginPath();
+ctxR.moveTo(120, 215);
+ctxR.lineTo(900, 215);
+ctxR.stroke();
+
+// B. 编号与分类（加深）
+ctxR.fillStyle = '#664433';
+ctxR.font = 'bold 34px sans-serif';
+ctxR.textAlign = 'left';
+ctxR.fillText(`编号: ${data.code}   |   分类: [ ${data.type} ]`, 120, 275);
+
+// C. 核心意象块
+ctxR.fillStyle = '#b81414';
+ctxR.font = 'bold 36px sans-serif';
+ctxR.fillText('【 核心意象 】', 120, 360);
+ctxR.fillStyle = '#222222'; // 核心意象内容加深
+ctxR.font = 'bold 36px sans-serif';
+let currRY = wrapText(ctxR, data.keywords, 120, 420, 784, 52, "left");
+
+// D. 基础象征意义
+currRY += 40;
+ctxR.fillStyle = '#774422'; // 标题加深
+ctxR.font = 'bold 36px sans-serif';
+ctxR.fillText('【 基础象征意义 】', 120, currRY);
+ctxR.fillStyle = '#222222'; // 内容加深
+ctxR.font = '34px sans-serif';
+currRY = wrapText(ctxR, data.brief_symbol, 120, currRY + 60, 784, 48, "left");
+
+// E. 原初映射意义
+currRY += 40;
+ctxR.fillStyle = '#664422'; // 标题加深
+ctxR.font = 'bold 36px sans-serif';
+ctxR.fillText('【 原初映射意义 】', 120, currRY);
+ctxR.fillStyle = '#222222'; // 内容加深
+ctxR.font = 'italic 34px sans-serif';
+wrapText(ctxR, data.proto, 120, currRY + 60, 784, 48, "left");
+
+// F. 评估提示
+if (data.eval_tips) {
+    currRY += 150;
+
+    ctxR.fillStyle = '#332211'; // 标题加深，和整体风格统一
+    ctxR.font = 'bold 36px sans-serif';
+    ctxR.fillText('【 评估提示 】', 120, currRY);
+
+    ctxR.fillStyle = '#222222'; // 内容加深
+    ctxR.font = '34px sans-serif';
+    currRY = wrapText(ctxR, data.eval_tips, 120, currRY + 60, 784, 48, "left");
+}
+
+
+    // 底部固定位置的高级手势指引
+    ctxR.fillStyle = '#8a2be2'; ctxR.font = 'bold 34px sans-serif';
+    ctxR.fillText('👉 握拳 (0.6秒) 抽取全量深层空间档案', 120, 1280);
+
+    // ✅ 右页折痕：在画布最左侧画一条线
+    const foldGradR = ctxR.createLinearGradient(0, 0, 10, 0);
+foldGradR.addColorStop(0, 'rgba(60,40,30, 0.1)');
+foldGradR.addColorStop(0.5, 'rgba(60,40,30, 0.7)');
+foldGradR.addColorStop(1, 'rgba(60,40,30, 0.1)');
+ctxR.strokeStyle = foldGradR;
+ctxR.lineWidth = 6;
+    ctxR.beginPath();
+    ctxR.moveTo(2, 80); // 靠近最左边，从边框顶部开始
+    ctxR.lineTo(2, 1400 - 80); // 一直画到边框底部
+    ctxR.stroke();
+
+    // ---------------------------------------------------------------
+    // 3. 详情页双联羊皮纸：真正的【跨页文本流】自适应排版引擎
+    // ---------------------------------------------------------------
+    const ctxDL = sharedCtxDetailLeft;
+    const ctxDR = sharedCtxDetailRight;
+
+    // 初始化两张纸的背景与精致双层金边
+[ctxDL, ctxDR].forEach(ctx => {
+    // 改成带轻微渐变的背景
+const gradient = ctx.createLinearGradient(0, 0, 0, 1400);
+gradient.addColorStop(0, '#fffaf0');
+gradient.addColorStop(1, '#f5efe0'); // 底部稍微暗一点，模拟纸张质感
+ctx.fillStyle = gradient;
+ctx.fillRect(0, 0, 1000, 1400);
+
+    // 外细金边
+    ctx.strokeStyle = '#d4af37';
+    ctx.lineWidth = 3;
+    ctx.strokeRect(30, 30, 940, 1340);
+
+    // 内细金线（更精致）
+    ctx.strokeStyle = '#e8c868';
+    ctx.lineWidth = 2;
+    ctx.strokeRect(38, 38, 924, 1324);
+});
+
+    // 仅在左页顶部绘制主标题
+    ctxDL.fillStyle = '#1a0f07'; ctxDL.font = 'bold 44px serif'; ctxDL.textAlign = 'center';
+    ctxDL.fillText(`【 ${data.name} · 沙具深度档案 】`, 500, 100);
+
+    // ==========================================
+    // 核心：跨画布文本流引擎 (Cross-Canvas Flow Engine)
+    // ==========================================
+    let currentCtx = ctxDL;  // 当前正在绘制的画笔（默认从左页开始）
+    let currY = 180;         // 左页正文起始 Y 坐标
+    const maxY = 1250;       // 触底换页阈值（留出底部空间）
+    const rightPageStartY = 100; // 右页如果换页了，起始的 Y 坐标
+
+    const drawSectionFlow = (title, text) => {
+    // 1. 预判换页
+    if (currentCtx === ctxDL && currY + 100 > maxY) {
+        currentCtx = ctxDR;
+        currY = rightPageStartY;
+    }
+
+    // ======================
+    // 标题：弱化深色块 → 浅金背景 + 细下划线
+    // ======================
+    currentCtx.fillStyle = 'rgba(212, 175, 55, 0.08)';
+    currentCtx.fillRect(60, currY, 880, 46);
+
+    currentCtx.fillStyle = '#8d5a3c';
+    currentCtx.font = 'bold 34px "Source Han Serif", "SimSun", serif';
+    currentCtx.textAlign = 'left';
+    currentCtx.fillText(title, 80, currY + 32);
+
+    // 标题下方细金线
+    currentCtx.strokeStyle = '#d4af37';
+    currentCtx.lineWidth = 1.5;
+    currentCtx.beginPath();
+    currentCtx.moveTo(60, currY + 46);
+    currentCtx.lineTo(940, currY + 46);
+    currentCtx.stroke();
+
+    currY += 100;
+
+    // ======================
+    // 正文：大字体 + 高行高 + 衬线古籍字体
+    // ======================
+    currentCtx.fillStyle = '#110a05';
+    currentCtx.font = '32px "FangSong", "仿宋", serif';
+    const lineHeight = 51;
+    const maxLineWidth = 880;
+
+    // ======================
+    // 九宫格自动变成 • 项目符号列表
+    // ======================
+    let lines = text.split(/\n|；|;/).map(s => s.trim()).filter(s => s);
+    const isGrid = title.includes('九宫格') || title.includes('GRID');
+
+    if (isGrid) {
+        lines = lines.map(s => '• ' + s);
+    } else {
+        // 非九宫格的内容，在每一段（句）开头加上两个全角空格
+        lines = lines.map(s => '\u3000\u3000' + s);
+    }
+
+    for (let line of lines) {
+        let parts = [];
+        let currentPart = '';
+
+        for (let c of line) {
+            const testWidth = currentCtx.measureText(currentPart + c).width;
+            if (testWidth > maxLineWidth) {
+                parts.push(currentPart);
+                currentPart = c;
+            } else {
+                currentPart += c;
+            }
+        }
+        if (currentPart) parts.push(currentPart);
+
+        for (let p of parts) {
+            if (currentCtx === ctxDL && currY > maxY) {
+                currentCtx = ctxDR;
+                currY = rightPageStartY;
+                currentCtx.fillStyle = '#110a05';
+                currentCtx.font = '32px "FangSong", "仿宋", serif';
+                currentCtx.textAlign = 'left';
+            }
+
+            currentCtx.fillText(p, 60, currY);
+            currY += lineHeight;
+        }
+
+        currY += 10;
+    }
+
+    // 段落间距加大（卡片呼吸感）
+    currY += 41;
+
+    if (currentCtx === ctxDL && currY > maxY) {
+        currentCtx = ctxDR;
+        currY = rightPageStartY;
+    }
+};
+
+    // 依次灌入内容，引擎会自动计算行高，把左页填满后再填右页
+    drawSectionFlow("一、 深层象征释义 (DEEP SYMBOL)", data.deep_symbol);
+    drawSectionFlow("二、 心理学学派理论基石 (SYMBOL THEORY)", data.symbol_theory);
+    drawSectionFlow("三、 沙盘九宫格空间落位解析 (GRID MEANING)", data.grid_meaning);
+    drawSectionFlow("四、 拓扑空间动力学依据 (GRID THEORY)", data.grid_theory);
+
+    // 底部返回手势指引（强制画在右侧页面的最底部）
+    ctxDR.fillStyle = '#b88f48';
+ctxDR.font = 'bold 32px "SimSun", serif';
+ctxDR.textAlign = 'center';
+ctxDR.fillText('--- 手指全张开，即可收回纸张 ---', 500, 1350);
+
+sharedTexLeft.needsUpdate = true;    // 👈 新增：书本左页纹理刷新
+    sharedTexRight.needsUpdate = true;
+
+sharedTexDetailLeft.needsUpdate = true;
+    sharedTexDetailRight.needsUpdate = true;
+}
+
+        function wrapText(context, text, x, y, maxWidth, lineHeight, maxLines = 100) {
+            const words = text.split(''); let line = ''; let currentLine = 0; context.font = '34px sans-serif';
+            for(let n = 0; n < words.length; n++) {
+                const testLine = line + words[n]; const metrics = context.measureText(testLine); const testWidth = metrics.width;
+                if (testWidth > maxWidth && n > 0) { context.fillText(line, x, y); line = words[n]; y += lineHeight; currentLine++; if(currentLine >= maxLines) return y; }
+                else { line = testLine; }
+            }
+            context.fillText(line, x, y); return y + lineHeight;
+        }
+
+        function createAdvancedBook() {
+            const coverMat = new THREE.MeshStandardMaterial({ color: 0x2d1b0e, roughness: 0.9, bumpScale: 0.05 });
+            const leftPageMat = new THREE.MeshStandardMaterial({ map: sharedTexLeft, roughness: 0.4 });
+            const rightPageMat = new THREE.MeshStandardMaterial({ map: sharedTexRight, roughness: 0.4 });
+            const pageBackMat = new THREE.MeshStandardMaterial({ color: 0xe8e0d5 });
+
+            const pageGeo = new THREE.BoxGeometry(22, 30, 0.6);
+
+            rightPageMesh = new THREE.Mesh(pageGeo, [pageBackMat, pageBackMat, pageBackMat, pageBackMat, rightPageMat, coverMat]);
+            rightPageMesh.position.set(11, 0, 0);
+            bookGroup.add(rightPageMesh);
+
+            leftPageGroup = new THREE.Group();
+            const leftPageMesh = new THREE.Mesh(pageGeo, [pageBackMat, pageBackMat, pageBackMat, pageBackMat, leftPageMat, coverMat]);
+            leftPageMesh.position.set(-11, 0, 0);
+            leftPageGroup.add(leftPageMesh);
+            bookGroup.add(leftPageGroup);
+
+            leftPageGroup.rotation.y = Math.PI;
+            bookGroup.position.set(0, targetBookPosY, 0);
+
+            bookGroup.scale.set(2.5, 2.5, 2.5);
+
+            // === 详情页：改为左右两张并排的羊皮纸 ===
+            const detailMatLeft = new THREE.MeshStandardMaterial({ map: sharedTexDetailLeft, roughness: 1.5, transparent: true, opacity: 0 });
+            detailPaperMeshLeft = new THREE.Mesh(new THREE.PlaneGeometry(48, 60), detailMatLeft);
+            detailPaperMeshLeft.position.set(-26, 0, 28);
+            detailPaperMeshLeft.scale.set(0, 0, 0);
+            detailPaperMeshLeft.rotation.y = 0.0; // 微微向内翻折，增强立体感
+            scene.add(detailPaperMeshLeft);
+
+            const detailMatRight = new THREE.MeshStandardMaterial({ map: sharedTexDetailRight, roughness: 1.5, transparent: true, opacity: 0 });
+            detailPaperMeshRight = new THREE.Mesh(new THREE.PlaneGeometry(48, 60), detailMatRight);
+            detailPaperMeshRight.position.set(26, 0, 28);
+            detailPaperMeshRight.scale.set(0, 0, 0);
+            detailPaperMeshRight.rotation.y = 0.0; // 微微向内翻折
+            scene.add(detailPaperMeshRight);
+            // === 第2步：添加到 createAdvancedBook 函数的最后面 ===
+            const flyMat = new THREE.MeshStandardMaterial({ color: 0xf2ebe1, roughness: 0.8 });
+            const flyGeo = new THREE.BoxGeometry(22, 30, 0.008); // 极薄的书页
+            for(let i = 0; i < 4; i++) {
+                let flyMesh = new THREE.Mesh(flyGeo, flyMat);
+                flyMesh.position.set(-11, 0, 0);
+                let flyGroup = new THREE.Group();
+                flyGroup.add(flyMesh);
+                flyGroup.rotation.y = Math.PI;
+                flyGroup.visible = false; // 平时隐身，绝对不卡顿
+                bookGroup.add(flyGroup);
+                flyingPages.push(flyGroup);
+                targetFlyingRots.push(Math.PI);
+            }
+        }
+
+        function animate() {
+    requestAnimationFrame(animate);
+
+    if (swipeCooldown > 0) swipeCooldown--;
+
+    ringGroup.rotation.y += (targetRingRotY - ringGroup.rotation.y) * 0.1;
+    ringGroup.position.y += (targetRingPosY - ringGroup.position.y) * 0.08;
+    ringGroup.position.z += (targetRingPosZ - ringGroup.position.z) * 0.08;
+    ringGroup.scale.lerp(new THREE.Vector3(targetRingScale, targetRingScale, targetRingScale), 0.08);
+
+    // ============================
+    // 【新增】让 选中的文字 上下漂浮
+    // ============================
+    const floatWave = Math.sin(Date.now() * 0.0015) * 1.2; // 漂浮幅度
+
+    ringWordMeshes.forEach((mesh, i) => {
+        if(mesh.userData.targetScale) {
+            const s = mesh.userData.targetScale;
+            mesh.scale.lerp(new THREE.Vector3(s, s, s), 0.1);
+        }
+        mesh.lookAt(camera.position);
+
+        mesh.getWorldPosition(tempWorldPos);
+        const isActive = (i === currentActiveIndex);
+        mesh.material.opacity = isActive ? 1 : (tempWorldPos.z < 0 ? 0.35 : 0.8);
+
+        // 只有激活的文字才漂浮
+        if (isActive) {
+            mesh.position.y = 0 + floatWave;
+        } else {
+            mesh.position.y = 0;
+        }
+    });
+
+    bookGroup.position.y += (targetBookPosY - bookGroup.position.y) * 0.08;
+    bookGroup.rotation.x += (targetBookRotX - bookGroup.rotation.x) * 0.08;
+
+    leftPageGroup.rotation.y += (targetLeftPageRotY - leftPageGroup.rotation.y) * 0.1;
+    if(currentState === STATE.OPENED || currentState === STATE.ZOOM) {
+        leftPageGroup.position.z += (0 - leftPageGroup.position.z) * 0.1;
+        bookGroup.position.y += Math.sin(Date.now() * 0.002) * 0.05;
+    } else {
+        leftPageGroup.position.z += (0.6 - leftPageGroup.position.z) * 0.1;
+    }
+
+    // === 驱动两张详情页的动画 ===
+    [detailPaperMeshLeft, detailPaperMeshRight].forEach(mesh => {
+        mesh.scale.lerp(new THREE.Vector3(targetDetailScale, targetDetailScale, targetDetailScale), 0.1);
+        mesh.position.y += (targetDetailPosY - mesh.position.y) * 0.1;
+        mesh.material.opacity += (targetDetailAlpha - mesh.material.opacity) * 0.1;
+        if(currentState === STATE.ZOOM) {
+            mesh.position.z = 28 + Math.sin(Date.now() * 0.002) * 0.5;
+        }
+    });
+
+    // === 翻页纸张残影插值（保持不动） ===
+    flyingPages.forEach((p, idx) => {
+         if(p.visible) {
+             p.rotation.y += (targetFlyingRots[idx] - p.rotation.y) * 0.25;
+             p.position.z = leftPageGroup.position.z - (idx + 1) * 0.1;
+         }
+    });
+
+    // ===================================================================
+            // 【双重粒子驱动系统】：指引流线 + 文字底盘加冕圆环 完美共存
+            // ===================================================================
+            if (currentState === STATE.RING && centerGloryIcon) {
+                // 1. 图标高显、轻柔上下呼吸浮动
+                centerGloryIcon.material.opacity += (centerGloryIcon.userData.targetOpacity - centerGloryIcon.material.opacity) * 0.1;
+                const iconBaseY = 18 + floatWave;
+                const breatheY = Math.sin(Date.now() * 0.0012) * 0.35;
+                centerGloryIcon.position.y = iconBaseY + breatheY;
+
+                // 2. 指引线几何参数准备
+                const topY = centerGloryIcon.position.y - 10.0;
+                const bottomY = -3 + floatWave;
+                const totalLength = topY - bottomY;
+
+                // 3. 分流驱动 350 个粒子
+                // ===================================================================
+        // 【视觉引擎重构二】：加冕圆环“三色圣火”微粒交织驱动系统
+        // ===================================================================
+        iconParticles.forEach((p, idx) => {
+            p.mesh.visible = centerGloryIcon.material.opacity > 0.3;
+
+            if (p.mesh.visible) {
+                // 所有人保持顺畅流动
+                p.progress += p.speed;
+                if (p.progress > 1) p.progress -= 1;
+
+                if (idx < 150) {
+                    // --- 1. 纵向倒水滴指引流线部分（维持原样） ---
+                    const currentY = topY - (p.progress * totalLength);
+                    const widthFactor = Math.sin(p.progress * Math.PI);
+                    const maxRadius = 3.0;
+
+                    const angle = p.seed + (Date.now() * 0.0025);
+                    const offsetX = Math.cos(angle) * maxRadius * widthFactor;
+                    const offsetZ = Math.sin(angle) * maxRadius * widthFactor;
+
+                    p.mesh.position.set(offsetX, currentY, -10 + offsetZ);
+
+                    // 稍微提亮连线粒子的基本亮度
+                    p.mesh.material.opacity = 0.55 + Math.sin(Date.now() * p.blinkSpeed + p.seed) * 0.25;
+                    p.mesh.material.size = 1.1; // 适当微调，使其在拉远时清晰可见
+
+                } else {
+                    // --- 2. 文字下方加冕圆形光轨部分（注入三色交织算法） ---
+                    const ringCenterY = -4.2 + floatWave;
+                    const ringAngle = p.progress * Math.PI * 2;
+                    const ringRadius = 7.0; // 稍微扩大 0.2 像素，让光环更舒展地环抱大字体
+
+                    const ringOffset = Math.sin(Date.now() * 0.003 + p.seed) * 0.25;
+                    const finalRadius = ringRadius + ringOffset;
+
+                    const finalX = Math.cos(ringAngle) * finalRadius;
+                    const finalZ = Math.sin(ringAngle) * finalRadius;
+                    const finalY = ringCenterY + finalZ * 0.28;
+
+                    p.mesh.position.set(finalX, finalY, -10.3); // 依然完美躲在文字后面
+
+                    // 🔥【核心大修】：根据粒子序号进行“三色混合调配”，产生奢华的魔法火光晕染
+                    if (idx % 3 === 0) {
+                        // 30% 粒子蜕变为极致闪耀的“白金圣光微粒”
+                        p.mesh.material.color.setHex(0xffffff);
+                        p.mesh.material.size = 1.3; // 颗粒略大，制造星芒点缀
+                    } else if (idx % 3 === 1) {
+                        // 40% 粒子维持纯正高贵的“皇家黄金”色泽
+                        p.mesh.material.color.setHex(0xffd700);
+                        p.mesh.material.size = 0.9;
+                    } else {
+                        // 30% 粒子异化为温暖柔和的“赤金/橙红火星”（对应你设计的橙黄魔法风格）
+                        p.mesh.material.color.setHex(0xff6a00);
+                        p.mesh.material.size = 1.0;
+                    }
+
+                    // 缓慢高雅的整体明暗呼吸
+                    const ringBreatheAlpha = 0.6 + Math.sin(Date.now() * 0.001) * 0.25;
+                    const singleBlink = Math.sin(Date.now() * p.blinkSpeed + p.seed) * 0.25;
+                    p.mesh.material.opacity = (ringBreatheAlpha + singleBlink) * centerGloryIcon.material.opacity;
+                }
+            }
+        });
+            } else if (centerGloryIcon) {
+                centerGloryIcon.material.opacity = 0;
+                iconParticles.forEach(p => p.mesh.visible = false);
+            }
+
+    renderer.render(scene, camera);
+}
+
+        async function setupMediaPipe() {
+            const vision = await FilesetResolver.forVisionTasks("https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.0/wasm");
+            const handLandmarker = await HandLandmarker.createFromOptions(vision, {
+                baseOptions: { modelAssetPath: "https://storage.googleapis.com/mediapipe-models/hand_landmarker/hand_landmarker/float16/1/hand_landmarker.task", delegate: "GPU" },
+                runningMode: "VIDEO", numHands: 1
+            });
+            const video = document.getElementById("input-video");
+            navigator.mediaDevices.getUserMedia({ video: true }).then((stream) => {
+                video.srcObject = stream;
+                video.addEventListener("loadeddata", () => {
+                    document.getElementById('loading').style.display = 'none';
+                    document.getElementById('status-text').innerText = "潜意识空间已连线";
+                    predictWebcam(handLandmarker, video);
+                });
+            });
+        }
+
+        let lastVideoTime = -1;
+        async function predictWebcam(handLandmarker, video) {
+            try {
+                if (video.currentTime !== lastVideoTime) {
+                    lastVideoTime = video.currentTime;
+                    const result = handLandmarker.detectForVideo(video, performance.now());
+                    const canvas = document.getElementById('skeleton-canvas'); const ctx = canvas.getContext('2d');
+                    canvas.width = video.videoWidth; canvas.height = video.videoHeight; ctx.clearRect(0, 0, canvas.width, canvas.height);
+
+                    if (result.landmarks && result.landmarks.length > 0) {
+                        isHandPresent = true; drawSkeleton(ctx, result.landmarks[0], canvas.width, canvas.height); handleGesture(result.landmarks[0]);
+                    } else { isHandPresent = false; }
+                }
+            } catch (e) {}
+            requestAnimationFrame(() => predictWebcam(handLandmarker, video));
+        }
+
+        function drawSkeleton(ctx, landmarks, w, h) {
+            ctx.lineWidth = 3; ctx.strokeStyle = '#d4af37'; ctx.fillStyle = '#ff4500';
+            const connections = [[0,1],[1,2],[2,3],[3,4],[0,5],[5,6],[6,7],[7,8],[5,9],[9,10],[10,11],[11,12],[9,13],[13,14],[14,15],[15,16],[13,17],[17,18],[18,19],[19,20],[0,17]];
+            ctx.beginPath();
+            for (let i = 0; i < connections.length; i++) { const start = landmarks[connections[i][0]], end = landmarks[connections[i][1]]; ctx.moveTo(start.x * w, start.y * h); ctx.lineTo(end.x * w, end.y * h); } ctx.stroke();
+            for(let i=0; i<landmarks.length; i++) {
+                ctx.beginPath(); ctx.arc(landmarks[i].x * w, landmarks[i].y * h, 5, 0, 2 * Math.PI);
+                ctx.fillStyle = '#00ff88'; ctx.fill();
+            }
+        }
+
+        function handleGesture(landmarks) {
+            const palmX = landmarks[0].x;
+            const palmY = landmarks[0].y;
+            const deltaX = palmX - lastHandPos.x;
+            const deltaY = palmY - lastHandPos.y;
+            lastHandPos.x = palmX;
+            lastHandPos.y = palmY;
+
+            const currentSpeed = Math.abs(deltaX);
+
+            let folded = 0;
+            [8,12,16,20].forEach(i => {
+                if(Math.sqrt(Math.pow(landmarks[i].x-landmarks[0].x,2) + Math.pow(landmarks[i].y-landmarks[0].y,2)) < 0.3) folded++;
+            });
+
+            const isOpen = folded === 0;
+            const isFistCandidate = folded >= 3 && currentSpeed < 0.025;
+
+            const pinchDist = Math.sqrt(Math.pow(landmarks[4].x-landmarks[8].x,2) + Math.pow(landmarks[4].y-landmarks[8].y,2));
+            const isPinchCandidate = pinchDist < 0.07 && currentSpeed < 0.02;
+
+            const statusBadge = document.getElementById('mode-badge');
+            const statusText = document.getElementById('status-text');
+
+            if (swipeCooldown > 0) { swipeCooldown--; return; }
+
+            if (currentState === STATE.RING) {
+                if (isOpen && deltaX > 0.015) {
+                    targetRingRotY += angleStep;
+                    updateActiveRingItem();
+                    swipeCooldown = 30;
+                    statusText.innerText = "转动词环";
+                }
+
+                if (isFistCandidate) {
+                    fistHoldFrames++;
+                    statusBadge.innerText = `抓取确认中... (${fistHoldFrames}/8)`;
+                    statusBadge.style.color = "#ffaa00";
+
+                    if (fistHoldFrames >= 8) {
+                        currentState = STATE.TRANSITION;
+                        statusBadge.innerText = "解析空间展开"; statusBadge.style.color = "#00ff88";
+                        statusText.innerText = `锁定目标：${SAND_TOOLS_DATA[currentActiveIndex].name}`;
+
+                        updateCanvasContent(currentActiveIndex);
+
+                        targetRingScale = 0.5;
+                        targetRingPosY = -20;
+                        targetRingPosZ = -40;
+
+                        // 1. 书从上方轻盈飞下来
+targetBookPosY = 80;
+setTimeout(() => {
+  targetBookPosY = 0;
+}, 100);
+
+// 2. 初始完全闭合（书本合拢状态）
+targetLeftPageRotY = Math.PI;
+leftPageGroup.position.z = 0.25;
+
+// 3. 【8页超薄快速翻阅】真实书本哗啦感
+flyingPages.forEach((p, idx) => {
+  p.visible = true;
+  p.rotation.y = Math.PI;
+  targetFlyingRots[idx] = Math.PI;
+
+  // 超快翻阅：每 45ms 翻一页，极流畅
+  setTimeout(() => {
+    targetFlyingRots[idx] = 0.08; // 超薄小角度，更真实
+  }, 200 + idx * 45);
+});
+
+// 4. 最终定格在目标页
+setTimeout(() => {
+  targetLeftPageRotY = 0;
+  targetBookRotX = 0;
+}, 200 + 8 * 45);
+
+// 5. 翻完自动隐藏书页（节省性能）
+setTimeout(() => {
+  flyingPages.forEach(p => p.visible = false);
+}, 1000);
+
+                        // 5. 动画完成，进入交互状态
+                        setTimeout(() => {
+                            currentState = STATE.OPENED;
+                            document.getElementById('instruction-panel').innerHTML =
+                                `• 状态 : <span id="mode-badge" style="color:#00ff88;font-weight:bold;">档案详阅</span><br/>` +
+                                `• 目标 : <span style="color:#ffd700;">${SAND_TOOLS_DATA[currentActiveIndex].name}</span><br/>` + "• <span style=\"color:#ffd700;font-weight:bold;\">握拳 (0.6秒)</span> : 抽取全量档案<br/>• <span style=\"color:#ffd700;font-weight:bold;\">张手向上划</span> : 收起档案并退回词环";
+                        }, 1800); // 时间延长以匹配新增的动画序列
+
+                        fistHoldFrames = 0;
+                    }
+                } else {
+                    if (fistHoldFrames > 0) {
+                        fistHoldFrames = 0;
+                        statusBadge.innerText = "全景词环浏览";
+                        statusBadge.style.color = "#00ff88";
+                    }
+                }
+            }
+
+            else if (currentState === STATE.OPENED) {
+                if (isPinchCandidate) {
+                    pinchHoldFrames++;
+                    statusBadge.innerText = `深度解析中... (${Math.floor(pinchHoldFrames/35*100)}%)`;
+                    statusBadge.style.color = "#ffaa00";
+
+                    if (pinchHoldFrames >= 15) {
+                        currentState = STATE.ZOOM;
+                        targetDetailScale = 1.1;
+                        targetDetailPosY = 0; targetDetailAlpha = 1;
+                        statusBadge.innerText = "深度档案研读"; statusBadge.style.color = "#ffd700";
+                        pinchHoldFrames = 0;
+                        swipeCooldown = 30;
+                    }
+                } else {
+                    if (pinchHoldFrames > 0) {
+                        pinchHoldFrames = 0;
+                        statusBadge.innerText = "档案详阅";
+                        statusBadge.style.color = "#00ff88";
+                    }
+                }
+
+                if (isOpen && deltaY < -0.025) {
+                    currentState = STATE.TRANSITION;
+                    statusText.innerText = "档案收回，返回空间";
+
+                    targetLeftPageRotY = Math.PI;
+                    setTimeout(() => { targetBookPosY = 150; }, 300);
+
+                    targetRingScale = 1;
+                    targetRingPosY = 10;
+                    targetRingPosZ = 0;
+
+                    setTimeout(() => {
+                        currentState = STATE.RING;
+                        document.getElementById('instruction-panel').innerHTML =
+                            `• 状态 : <span id="mode-badge" style="color:#ffd700;font-weight:bold;">全景词环浏览</span><br/>` +
+                            `• <span style="color:#ffd700;font-weight:bold;">张手向左划</span> : 拨动词环 (单向)<br/>` +
+                            `• <span style="color:#ffd700;font-weight:bold;">握拳抓取 (保持)</span> : 召唤档案古籍`;
+                    }, 1000);
+                    swipeCooldown = 30;
+                }
+            }
+
+            else if (currentState === STATE.ZOOM) {
+                if (isOpen) {
+                    if (deltaY < -0.025) {
+                        currentState = STATE.TRANSITION;
+                        targetDetailScale = 0; targetDetailPosY = -20; targetDetailAlpha = 0;
+                        targetLeftPageRotY = Math.PI;
+                        setTimeout(() => { targetBookPosY = 150; }, 300);
+                        targetRingScale = 1; targetRingPosY = 10; targetRingPosZ = 0;
+                        setTimeout(() => {
+                            currentState = STATE.RING;
+                            document.getElementById('instruction-panel').innerHTML =
+                            `• 状态 : <span id="mode-badge" style="color:#ffd700;font-weight:bold;">全景词环浏览</span><br/>` +
+                            `• <span style="color:#ffd700;font-weight:bold;">张手向左划</span> : 拨动词环 (单向)<br/>` +
+                            `• <span style="color:#ffd700;font-weight:bold;">握拳抓取 (保持)</span> : 召唤档案古籍`;
+                        }, 1000);
+                        swipeCooldown = 30;
+                    } else {
+                        currentState = STATE.OPENED;
+                        targetDetailScale = 0; targetDetailPosY = -20; targetDetailAlpha = 0;
+                        statusBadge.innerText = "档案详阅"; statusBadge.style.color = "#00ff88";
+                        pinchHoldFrames = 0; swipeCooldown = 20;
+                    }
+                }
+            }
+        }
+
+        function onWindowResize() { camera.aspect = window.innerWidth / window.innerHeight; camera.updateProjectionMatrix(); renderer.setSize(window.innerWidth, window.innerHeight); }
+
+        initThree(); animate(); setupMediaPipe();
+    </script>
+</body>
+</html>
